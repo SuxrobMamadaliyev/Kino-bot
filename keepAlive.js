@@ -6,7 +6,7 @@ const axios = require('axios');
  * serverni doimo "uyg'oq" holatda saqlaydi.
  */
 function startKeepAlive() {
-  const url = process.env.RENDER_EXTERNAL_URL;
+  const url = (process.env.RENDER_EXTERNAL_URL || '').replace(/\/+$/, '');
 
   if (!url) {
     console.warn('⚠️ RENDER_EXTERNAL_URL berilmagan, Keep-Alive funksiyasi ishlamaydi.');
@@ -17,7 +17,7 @@ function startKeepAlive() {
 
   setInterval(async () => {
     try {
-      await axios.get(`${url}/ping`);
+      await axios.get(`${url}/ping`, { timeout: 15000 });
       console.log(`🔄 Keep-Alive ping yuborildi: ${url}/ping`);
     } catch (err) {
       console.error('❌ Keep-Alive ping xatosi:', err.message);
