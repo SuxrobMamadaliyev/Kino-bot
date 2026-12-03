@@ -4,8 +4,7 @@ const userSchema = new mongoose.Schema({
   telegramId: {
     type: Number,
     required: true,
-    unique: true,
-    index: true,
+    unique: true, // unique o'zi indeks yaratadi (index: true bilan Mongoose "duplicate index" ogohlantirishini berardi)
   },
   status: {
     type: String,
