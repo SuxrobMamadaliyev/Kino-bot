@@ -11,16 +11,58 @@ const ADMIN_ID = Number(process.env.ADMIN_ID);
 if (!BOT_TOKEN) throw new Error('BOT_TOKEN environment variable topilmadi');
 if (!ADMIN_ID) throw new Error('ADMIN_ID environment variable topilmadi');
 
-const bot = new Telegraf(BOT_TOKEN);
+// handlerTimeout: Infinity — uzoq ishlaydigan handlerlar (masalan, reklama) 90 soniyada uzilib qolmasin
+const bot = new Telegraf(BOT_TOKEN, { handlerTimeout: Infinity });
+
+// ---------------------------------------------------------------------------
+// Yordamchi funksiyalar
+// ---------------------------------------------------------------------------
+
+// HTML parse_mode uchun matnni xavfsiz qilish.
+// (Avval Markdown ishlatilgan edi: kod yoki izohda "_" yoki "*" bo'lsa,
+// Telegram "can't parse entities" xatosini qaytarib, xabar umuman chiqmasdi.)
+function esc(text) {
+  return String(text ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+// Eskirgan callback query (masalan, server qayta ishga tushgandan keyin)
+// xato bermasligi uchun
+async function answerCb(ctx, text) {
+  try {
+    await ctx.answerCbQuery(text);
+  } catch (e) {
+    /* query too old — e'tiborsiz qoldiramiz */
+  }
+}
+
+// Xabarni tahrirlash, bo'lmasa yangi xabar yuborish.
+// "message is not modified" xatosida qayta yubormaydi (ikki marta bosilganda dublikat chiqmasin).
+async function editOrReply(ctx, text, extra = {}) {
+  try {
+    await ctx.editMessageText(text, extra);
+  } catch (e) {
+    if (e.description && e.description.includes('message is not modified')) return;
+    await ctx.reply(text, extra);
+  }
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const isPrivate = (ctx) => ctx.chat && ctx.chat.type === 'private';
 
 // ---------------------------------------------------------------------------
 // Admin uchun oddiy holat-mashinasi (state machine).
 // Faqat ADMIN_ID ishlatadi, shuning uchun bitta global obyekt yetarli.
 // ---------------------------------------------------------------------------
 const adminState = {
-  mode: null, // 'ADD_CHANNEL_WAIT_FORWARD' | 'ADD_CHANNEL_WAIT_LINK' | 'ADD_MOVIE_WAIT_CODE' | 'BROADCAST_WAIT_MESSAGE' | 'EDIT_CAPTION_WAIT_TEXT'
+  mode: null, // 'ADD_CHANNEL_WAIT_FORWARD' | 'ADD_CHANNEL_WAIT_LINK' | 'ADD_MOVIE_WAIT_VIDEO' | 'ADD_MOVIE_WAIT_CODE' | 'BROADCAST_WAIT_MESSAGE' | 'EDIT_CAPTION_WAIT_TEXT'
   temp: {},
 };
+
+let broadcastRunning = false;
 
 function resetAdminState() {
   adminState.mode = null;
@@ -28,19 +70,42 @@ function resetAdminState() {
 }
 
 function isAdmin(ctx) {
-  return ctx.from && ctx.from.id === ADMIN_ID;
+  return Boolean(ctx.from && ctx.from.id === ADMIN_ID);
 }
+
+// ---------------------------------------------------------------------------
+// Global xato ushlagich.
+// Busiz webhook rejimida xato bo'lsa Telegram shu update'ni qayta-qayta yuboradi.
+// ---------------------------------------------------------------------------
+bot.catch((err, ctx) => {
+  console.error(`❌ Bot xatosi (update ${ctx.update && ctx.update.update_id}):`, err);
+});
+
+// Bot faqat shaxsiy chatda ishlaydi. Majburiy guruhga admin qilib qo'shilganda
+// guruhdagi har bir xabarga "kino topilmadi" deb javob bermasligi uchun.
+bot.use(async (ctx, next) => {
+  if (ctx.chat && ctx.chat.type !== 'private') return;
+  return next();
+});
 
 // ---------------------------------------------------------------------------
 // Foydalanuvchini bazaga yozish / yangilash
 // ---------------------------------------------------------------------------
 async function upsertUser(telegramId) {
-  await User.findOneAndUpdate(
+  await User.updateOne(
     { telegramId },
     { $setOnInsert: { joinedAt: new Date() }, $set: { status: 'active' } },
-    { upsert: true, new: true }
+    { upsert: true }
   );
 }
+
+// Foydalanuvchi botni bloklasa / blokdan chiqarsa statusni yangilash
+bot.on('my_chat_member', async (ctx) => {
+  const upd = ctx.myChatMember;
+  if (!upd || upd.chat.type !== 'private') return;
+  const status = upd.new_chat_member.status === 'kicked' ? 'blocked' : 'active';
+  await User.updateOne({ telegramId: upd.from.id }, { $set: { status } });
+});
 
 // ---------------------------------------------------------------------------
 // Majburiy obuna xabarini chiqarish
@@ -76,24 +141,16 @@ bot.start(async (ctx) => {
 
 // "✅ Tekshirish" tugmasi
 bot.action('check_subscription', async (ctx) => {
-  await ctx.answerCbQuery();
   const { subscribed, notJoined } = await checkSubscription(bot, ctx.from.id);
 
   if (!subscribed) {
+    await answerCb(ctx, "❌ Hali barcha kanallarga a'zo bo'lmadingiz");
     const { text, keyboard } = buildSubscriptionMessage(notJoined);
-    try {
-      await ctx.editMessageText(text, keyboard);
-    } catch (e) {
-      await ctx.reply(text, keyboard);
-    }
-    return;
+    return editOrReply(ctx, text, keyboard);
   }
 
-  try {
-    await ctx.editMessageText('✅ Rahmat! Endi kino kodini yuborishingiz mumkin.');
-  } catch (e) {
-    await ctx.reply('✅ Rahmat! Endi kino kodini yuborishingiz mumkin.');
-  }
+  await answerCb(ctx);
+  return editOrReply(ctx, '✅ Rahmat! Endi kino kodini yuborishingiz mumkin.');
 });
 
 // ---------------------------------------------------------------------------
@@ -116,22 +173,18 @@ bot.command('admin', async (ctx) => {
 });
 
 bot.action('admin_back', async (ctx) => {
-  if (!isAdmin(ctx)) return;
+  if (!isAdmin(ctx)) return answerCb(ctx);
   resetAdminState();
-  await ctx.answerCbQuery();
-  try {
-    await ctx.editMessageText('🛠 Admin Panel', adminMainMenu());
-  } catch (e) {
-    await ctx.reply('🛠 Admin Panel', adminMainMenu());
-  }
+  await answerCb(ctx);
+  await editOrReply(ctx, '🛠 Admin Panel', adminMainMenu());
 });
 
 // ---------------------------------------------------------------------------
 // 📊 Statistika
 // ---------------------------------------------------------------------------
 bot.action('admin_stats', async (ctx) => {
-  if (!isAdmin(ctx)) return;
-  await ctx.answerCbQuery();
+  if (!isAdmin(ctx)) return answerCb(ctx);
+  await answerCb(ctx);
 
   const [total, active, blocked, moviesCount, viewsAgg, topMovie] = await Promise.all([
     User.countDocuments({}),
@@ -145,30 +198,26 @@ bot.action('admin_stats', async (ctx) => {
   const totalViews = viewsAgg[0]?.total || 0;
 
   const text =
-    `📊 *Statistika*\n\n` +
+    `📊 <b>Statistika</b>\n\n` +
     `👥 Jami foydalanuvchilar: ${total}\n` +
     `✅ Faol: ${active}\n` +
     `🚫 Bloklagan: ${blocked}\n` +
     `🎬 Jami kinolar: ${moviesCount}\n` +
     `👁 Jami ko'rishlar: ${totalViews}` +
-    (topMovie ? `\n🏆 Eng ko'p ko'rilgan: ${topMovie.code} (${topMovie.views} marta)` : '');
+    (topMovie ? `\n🏆 Eng ko'p ko'rilgan: ${esc(topMovie.code)} (${topMovie.views} marta)` : '');
 
-  try {
-    await ctx.editMessageText(text, {
-      parse_mode: 'Markdown',
-      ...Markup.inlineKeyboard([[Markup.button.callback('⬅️ Orqaga', 'admin_back')]]),
-    });
-  } catch (e) {
-    await ctx.reply(text, { parse_mode: 'Markdown' });
-  }
+  await editOrReply(ctx, text, {
+    parse_mode: 'HTML',
+    ...Markup.inlineKeyboard([[Markup.button.callback('⬅️ Orqaga', 'admin_back')]]),
+  });
 });
 
 // ---------------------------------------------------------------------------
 // 📢 Majburiy Obuna Boshqaruvi
 // ---------------------------------------------------------------------------
 bot.action('admin_subs_menu', async (ctx) => {
-  if (!isAdmin(ctx)) return;
-  await ctx.answerCbQuery();
+  if (!isAdmin(ctx)) return answerCb(ctx);
+  await answerCb(ctx);
   resetAdminState();
 
   const keyboard = Markup.inlineKeyboard([
@@ -178,17 +227,13 @@ bot.action('admin_subs_menu', async (ctx) => {
     [Markup.button.callback('⬅️ Orqaga', 'admin_back')],
   ]);
 
-  try {
-    await ctx.editMessageText('📢 Majburiy Obuna Boshqaruvi', keyboard);
-  } catch (e) {
-    await ctx.reply('📢 Majburiy Obuna Boshqaruvi', keyboard);
-  }
+  await editOrReply(ctx, '📢 Majburiy Obuna Boshqaruvi', keyboard);
 });
 
 // 📋 Kanallar ro'yxati
 bot.action('admin_list_channels', async (ctx) => {
-  if (!isAdmin(ctx)) return;
-  await ctx.answerCbQuery();
+  if (!isAdmin(ctx)) return answerCb(ctx);
+  await answerCb(ctx);
 
   const settings = await getSettings();
   const channels = settings.channels || [];
@@ -204,28 +249,30 @@ bot.action('admin_list_channels', async (ctx) => {
     )
     .join('\n\n');
 
-  await ctx.reply(`📋 Majburiy Kanal/Guruhlar:\n\n${text}`);
+  await ctx.reply(`📋 Majburiy Kanal/Guruhlar:\n\n${text}`, { disable_web_page_preview: true });
 });
 
 // ➕ Kanal qo'shish - boshlash
 bot.action('admin_add_channel', async (ctx) => {
-  if (!isAdmin(ctx)) return;
-  await ctx.answerCbQuery();
+  if (!isAdmin(ctx)) return answerCb(ctx);
+  await answerCb(ctx);
   resetAdminState();
   adminState.mode = 'ADD_CHANNEL_WAIT_FORWARD';
 
   await ctx.reply(
     "➕ Kanal/Guruh qo'shish:\n\n" +
       "1) Botni shu kanal/guruhga ADMIN qilib qo'shing.\n" +
-      "2) Keyin shu yerga ushbu kanal/guruhdan istalgan xabarni FORWARD qiling (Maxfiy kanallar uchun ham ishlaydi).\n\n" +
+      "2) Keyin shu yerga kanaldan istalgan xabarni FORWARD qiling.\n" +
+      "   Yoki kanal/guruh ID sini (masalan: -1001234567890) yoki @username ni yuboring " +
+      "(guruhlar uchun shu usul qulayroq).\n\n" +
       "Bekor qilish uchun /admin yuboring."
   );
 });
 
 // ❌ Kanal o'chirish - ro'yxatni chiqarish
 bot.action('admin_remove_channel_list', async (ctx) => {
-  if (!isAdmin(ctx)) return;
-  await ctx.answerCbQuery();
+  if (!isAdmin(ctx)) return answerCb(ctx);
+  await answerCb(ctx);
 
   const settings = await getSettings();
   const channels = settings.channels || [];
@@ -244,9 +291,9 @@ bot.action('admin_remove_channel_list', async (ctx) => {
 
 // ❌ Kanalni o'chirish - amalga oshirish
 bot.action(/^remove_channel_(.+)$/, async (ctx) => {
-  if (!isAdmin(ctx)) return;
+  if (!isAdmin(ctx)) return answerCb(ctx);
   const channelId = ctx.match[1];
-  await ctx.answerCbQuery();
+  await answerCb(ctx);
 
   const settings = await getSettings();
   settings.channels = settings.channels.filter((ch) => ch.id !== channelId);
@@ -259,18 +306,20 @@ bot.action(/^remove_channel_(.+)$/, async (ctx) => {
 // 🎬 Kino qo'shish
 // ---------------------------------------------------------------------------
 bot.action('admin_add_movie', async (ctx) => {
-  if (!isAdmin(ctx)) return;
-  await ctx.answerCbQuery();
+  if (!isAdmin(ctx)) return answerCb(ctx);
+  await answerCb(ctx);
   resetAdminState();
   adminState.mode = 'ADD_MOVIE_WAIT_VIDEO';
 
   await ctx.reply(
-    "🎬 Kino qo'shish:\n\nVideoni caption (izoh) bilan birga shu yerga yuboring.\n\nBekor qilish uchun /admin yuboring."
+    "🎬 Kino qo'shish:\n\nVideoni (yoki video faylni dokument sifatida) caption (izoh) bilan birga shu yerga yuboring.\n\nBekor qilish uchun /admin yuboring."
   );
 });
 
 // ---------------------------------------------------------------------------
 // 🗂 Kinolar ro'yxati (sahifalangan, ko'rilgan soni bilan)
+// Callback data'da kino KODI emas, uning _id si ishlatiladi:
+// Telegram callback_data 64 baytdan oshmasligi kerak, uzun kodlarda tugma xato berardi.
 // ---------------------------------------------------------------------------
 const MOVIES_PER_PAGE = 8;
 
@@ -293,11 +342,11 @@ async function renderMoviesListPage(page) {
   }
 
   const text =
-    `🗂 *Kinolar ro'yxati* (${totalCount} ta, sahifa ${safePage + 1}/${totalPages})\n\n` +
+    `🗂 <b>Kinolar ro'yxati</b> (${totalCount} ta, sahifa ${safePage + 1}/${totalPages})\n\n` +
     'Tafsilot va o\'chirish uchun kodni bosing:';
 
   const movieButtons = movies.map((m) => [
-    Markup.button.callback(`🎬 ${m.code} — 👁 ${m.views || 0}`, `movie_detail_${m.code}`),
+    Markup.button.callback(`🎬 ${m.code} — 👁 ${m.views || 0}`, `movie_detail_${m._id}`),
   ]);
 
   const navRow = [];
@@ -311,83 +360,88 @@ async function renderMoviesListPage(page) {
 }
 
 bot.action(/^admin_movies_list_(\d+)$/, async (ctx) => {
-  if (!isAdmin(ctx)) return;
-  await ctx.answerCbQuery();
+  if (!isAdmin(ctx)) return answerCb(ctx);
+  await answerCb(ctx);
   const page = Number(ctx.match[1]) || 0;
   const { text, keyboard } = await renderMoviesListPage(page);
-  try {
-    await ctx.editMessageText(text, { parse_mode: 'Markdown', ...keyboard });
-  } catch (e) {
-    await ctx.reply(text, { parse_mode: 'Markdown', ...keyboard });
-  }
+  await editOrReply(ctx, text, { parse_mode: 'HTML', ...keyboard });
 });
 
 // 🎬 Bitta kino tafsiloti
-bot.action(/^movie_detail_(.+)$/, async (ctx) => {
-  if (!isAdmin(ctx)) return;
-  await ctx.answerCbQuery();
+bot.action(/^movie_detail_([a-f0-9]{24})$/, async (ctx) => {
+  if (!isAdmin(ctx)) return answerCb(ctx);
+  await answerCb(ctx);
 
-  const code = ctx.match[1];
-  const movie = await Movie.findOne({ code });
+  const movie = await Movie.findById(ctx.match[1]);
 
   if (!movie) {
     return ctx.reply("⚠️ Bu kino topilmadi (o'chirilgan bo'lishi mumkin).");
   }
 
   const text =
-    `🎬 *Kino tafsiloti*\n\n` +
-    `🔢 Kod: ${movie.code}\n` +
+    `🎬 <b>Kino tafsiloti</b>\n\n` +
+    `🔢 Kod: ${esc(movie.code)}\n` +
     `👁 Ko'rilgan: ${movie.views || 0} marta\n` +
-    `📝 Izoh: ${movie.caption ? movie.caption : '—'}\n` +
+    `📝 Izoh: ${movie.caption ? esc(movie.caption) : '—'}\n` +
     `🗓 Qo'shilgan: ${movie.createdAt.toLocaleDateString('uz-UZ')}`;
 
   const keyboard = Markup.inlineKeyboard([
-    [Markup.button.callback('✏️ Izohni o\'zgartirish', `movie_edit_caption_${movie.code}`)],
-    [Markup.button.callback("🗑 O'chirish", `movie_delete_${movie.code}`)],
+    [Markup.button.callback('✏️ Izohni o\'zgartirish', `movie_edit_caption_${movie._id}`)],
+    [Markup.button.callback("🗑 O'chirish", `movie_delete_${movie._id}`)],
     [Markup.button.callback('⬅️ Ro\'yxatga qaytish', 'admin_movies_list_0')],
   ]);
 
-  try {
-    await ctx.editMessageText(text, { parse_mode: 'Markdown', ...keyboard });
-  } catch (e) {
-    await ctx.reply(text, { parse_mode: 'Markdown', ...keyboard });
-  }
+  await editOrReply(ctx, text, { parse_mode: 'HTML', ...keyboard });
 });
 
-// 🗑 Kinoni o'chirish
-bot.action(/^movie_delete_(.+)$/, async (ctx) => {
-  if (!isAdmin(ctx)) return;
-  await ctx.answerCbQuery();
+// 🗑 Kinoni o'chirish — avval tasdiqlash so'raladi (tasodifiy bosishdan himoya)
+bot.action(/^movie_delete_([a-f0-9]{24})$/, async (ctx) => {
+  if (!isAdmin(ctx)) return answerCb(ctx);
+  await answerCb(ctx);
 
-  const code = ctx.match[1];
-  const result = await Movie.deleteOne({ code });
+  const movie = await Movie.findById(ctx.match[1]).lean();
+  if (!movie) return ctx.reply('⚠️ Kino topilmadi yoki allaqachon o\'chirilgan.');
 
-  if (result.deletedCount === 0) {
+  await editOrReply(ctx, `🗑 "${esc(movie.code)}" kinosini rostdan o'chirasizmi?`, {
+    parse_mode: 'HTML',
+    ...Markup.inlineKeyboard([
+      [Markup.button.callback("✅ Ha, o'chirish", `movie_delconfirm_${movie._id}`)],
+      [Markup.button.callback('⬅️ Yo\'q, orqaga', `movie_detail_${movie._id}`)],
+    ]),
+  });
+});
+
+bot.action(/^movie_delconfirm_([a-f0-9]{24})$/, async (ctx) => {
+  if (!isAdmin(ctx)) return answerCb(ctx);
+  await answerCb(ctx);
+
+  const movie = await Movie.findByIdAndDelete(ctx.match[1]).lean();
+
+  if (!movie) {
     await ctx.reply('⚠️ Kino topilmadi yoki allaqachon o\'chirilgan.');
   } else {
-    await ctx.reply(`✅ Kino ("${code}") bazadan o'chirildi.`);
+    await ctx.reply(`✅ Kino ("${movie.code}") bazadan o'chirildi.`);
   }
 
   const { text, keyboard } = await renderMoviesListPage(0);
-  await ctx.reply(text, { parse_mode: 'Markdown', ...keyboard });
+  await ctx.reply(text, { parse_mode: 'HTML', ...keyboard });
 });
 
 // ✏️ Kino izohini o'zgartirish - boshlash
-bot.action(/^movie_edit_caption_(.+)$/, async (ctx) => {
-  if (!isAdmin(ctx)) return;
-  await ctx.answerCbQuery();
+bot.action(/^movie_edit_caption_([a-f0-9]{24})$/, async (ctx) => {
+  if (!isAdmin(ctx)) return answerCb(ctx);
+  await answerCb(ctx);
 
-  const code = ctx.match[1];
-  const movie = await Movie.findOne({ code });
+  const movie = await Movie.findById(ctx.match[1]);
   if (!movie) return ctx.reply('⚠️ Kino topilmadi.');
 
   resetAdminState();
   adminState.mode = 'EDIT_CAPTION_WAIT_TEXT';
-  adminState.temp.code = code;
+  adminState.temp.movieId = String(movie._id);
 
   const currentCaption = movie.caption ? movie.caption : '—';
   await ctx.reply(
-    `✏️ "${code}" kinosi uchun yangi izoh yuboring.\n\n` +
+    `✏️ "${movie.code}" kinosi uchun yangi izoh yuboring.\n\n` +
     `Hozirgi izoh: ${currentCaption}\n\n` +
     `Izohni o'chirish uchun - (tire) yuboring.\n` +
     `Bekor qilish uchun /admin yuboring.`
@@ -398,43 +452,98 @@ bot.action(/^movie_edit_caption_(.+)$/, async (ctx) => {
 // ✉️ Reklama (Broadcast)
 // ---------------------------------------------------------------------------
 bot.action('admin_broadcast', async (ctx) => {
-  if (!isAdmin(ctx)) return;
-  await ctx.answerCbQuery();
+  if (!isAdmin(ctx)) return answerCb(ctx);
+  await answerCb(ctx);
+
+  if (broadcastRunning) {
+    return ctx.reply('⏳ Oldingi reklama hali yuborilmoqda. Tugashini kuting.');
+  }
+
   resetAdminState();
   adminState.mode = 'BROADCAST_WAIT_MESSAGE';
 
   await ctx.reply(
     "✉️ Reklama xabarini yuboring (matn, rasm, video — istalgan turdagi xabar).\n" +
-      "Xabar barcha foydalanuvchilarga forward qilinadi.\n\n" +
+      "Xabar barcha foydalanuvchilarga nusxa (copy) qilib yuboriladi.\n\n" +
       "Bekor qilish uchun /admin yuboring."
   );
 });
 
-async function runBroadcast(ctx, fromChatId, messageId) {
-  const users = await User.find({ status: 'active' }).select('telegramId').lean();
-
+async function runBroadcast(adminChatId, fromChatId, messageId) {
+  broadcastRunning = true;
   let success = 0;
   let blockedCount = 0;
+  let failed = 0;
 
-  await ctx.reply(`⏳ Yuborish boshlandi... Jami: ${users.length} foydalanuvchi.`);
+  try {
+    const users = await User.find({ status: 'active' }).select('telegramId').lean();
+    await bot.telegram.sendMessage(adminChatId, `⏳ Yuborish boshlandi... Jami: ${users.length} foydalanuvchi.`);
 
-  for (const u of users) {
-    try {
-      await bot.telegram.copyMessage(u.telegramId, fromChatId, messageId);
-      success += 1;
-    } catch (err) {
-      blockedCount += 1;
-      await User.updateOne({ telegramId: u.telegramId }, { $set: { status: 'blocked' } });
+    for (const u of users) {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          await bot.telegram.copyMessage(u.telegramId, fromChatId, messageId);
+          success += 1;
+          break;
+        } catch (err) {
+          const code = err.response && err.response.error_code;
+          if (code === 429) {
+            // Flood limit: Telegram aytgan vaqtcha kutib, qayta urinamiz
+            const wait = (err.response.parameters?.retry_after || 5) * 1000;
+            await sleep(wait);
+            continue;
+          }
+          if (code === 403) {
+            // Faqat haqiqatan bloklagan / o'chirilgan akkauntlarni "blocked" deb belgilaymiz
+            blockedCount += 1;
+            await User.updateOne({ telegramId: u.telegramId }, { $set: { status: 'blocked' } });
+          } else {
+            failed += 1;
+            console.error(`Broadcast xatosi (${u.telegramId}):`, err.message);
+          }
+          break;
+        }
+      }
+      // Telegram limiti: ~30 xabar/soniya
+      await sleep(40);
     }
-    // Telegram flood-limitiga tushmaslik uchun kichik kechikish
-    await new Promise((resolve) => setTimeout(resolve, 50));
-  }
 
-  await ctx.reply(
-    `✅ Xabar yuborish yakunlandi!\n\n` +
-      `📨 ${success} ta odamga yetib bordi.\n` +
-      `🚫 ${blockedCount} ta odam botni bloklagan.`
-  );
+    await bot.telegram.sendMessage(
+      adminChatId,
+      `✅ Xabar yuborish yakunlandi!\n\n` +
+        `📨 ${success} ta odamga yetib bordi.\n` +
+        `🚫 ${blockedCount} ta odam botni bloklagan.` +
+        (failed ? `\n⚠️ ${failed} ta boshqa xato.` : '')
+    );
+  } catch (err) {
+    console.error('❌ Broadcast to\'xtadi:', err);
+    await bot.telegram
+      .sendMessage(adminChatId, `❌ Reklama yuborish to'xtadi: ${err.message}\n📨 Yuborilgan: ${success}`)
+      .catch(() => {});
+  } finally {
+    broadcastRunning = false;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Kanal/guruhni forward yoki ID/@username orqali aniqlash
+// ---------------------------------------------------------------------------
+async function resolveChannelFromMessage(msg) {
+  // Yangi Bot API: forward_origin; eski: forward_from_chat; anonim guruh admini: sender_chat
+  const origin = msg.forward_origin;
+  if (origin && origin.type === 'channel' && origin.chat) return origin.chat;
+  if (origin && origin.type === 'chat' && origin.sender_chat) return origin.sender_chat;
+  if (msg.forward_from_chat) return msg.forward_from_chat;
+
+  const text = msg.text && msg.text.trim();
+  if (text && (/^-?\d+$/.test(text) || /^@[A-Za-z0-9_]{4,}$/.test(text))) {
+    try {
+      return await bot.telegram.getChat(text);
+    } catch (e) {
+      return { error: e.description || e.message };
+    }
+  }
+  return null;
 }
 
 // ---------------------------------------------------------------------------
@@ -442,27 +551,52 @@ async function runBroadcast(ctx, fromChatId, messageId) {
 // (Bu handler oddiy foydalanuvchi xabarlaridan OLDIN ishlashi kerak)
 // ---------------------------------------------------------------------------
 bot.on('message', async (ctx, next) => {
-  if (!isAdmin(ctx) || !adminState.mode) {
+  if (!isAdmin(ctx) || !isPrivate(ctx) || !adminState.mode) {
     return next();
   }
 
   const msg = ctx.message;
 
-  // ---- 1) Kanal qo'shish: forward kutilmoqda ----
+  // ---- 1) Kanal qo'shish: forward yoki ID kutilmoqda ----
   if (adminState.mode === 'ADD_CHANNEL_WAIT_FORWARD') {
-    const fwdChat = msg.forward_from_chat;
-    if (!fwdChat) {
-      return ctx.reply("⚠️ Iltimos, kanal/guruhdan xabarni FORWARD qiling.");
+    const chat = await resolveChannelFromMessage(msg);
+    if (!chat) {
+      return ctx.reply(
+        "⚠️ Iltimos, kanaldan xabarni FORWARD qiling yoki kanal/guruh ID sini (-100...) yoki @username ni yuboring."
+      );
+    }
+    if (chat.error) {
+      return ctx.reply(
+        `⚠️ Kanal/guruh topilmadi: ${chat.error}\nBot u yerda admin ekanini tekshirib, qayta yuboring.`
+      );
     }
 
-    adminState.temp.channelId = String(fwdChat.id);
-    adminState.temp.channelTitle = fwdChat.title || fwdChat.username || 'Nomsiz';
-    adminState.temp.channelType = fwdChat.type === 'channel' ? 'channel' : 'group';
+    // Bot shu chatda admin ekanini tekshirish — aks holda obunani tekshira olmaydi
+    try {
+      const me = await bot.telegram.getChatMember(chat.id, ctx.botInfo.id);
+      if (!['administrator', 'creator'].includes(me.status)) {
+        return ctx.reply("⚠️ Bot bu kanal/guruhda ADMIN emas. Avval botni admin qiling, so'ng qayta yuboring.");
+      }
+    } catch (e) {
+      return ctx.reply("⚠️ Bot bu kanal/guruhga kira olmadi. Avval botni admin qiling, so'ng qayta yuboring.");
+    }
+
+    const settings = await getSettings();
+    if (settings.channels.some((ch) => ch.id === String(chat.id))) {
+      resetAdminState();
+      return ctx.reply("ℹ️ Bu kanal/guruh allaqachon ro'yxatda bor.");
+    }
+
+    adminState.temp.channelId = String(chat.id);
+    adminState.temp.channelTitle = chat.title || chat.username || 'Nomsiz';
+    adminState.temp.channelType = chat.type === 'channel' ? 'channel' : 'group';
     adminState.mode = 'ADD_CHANNEL_WAIT_LINK';
 
+    const hint = chat.username ? `\n\nOchiq kanal uchun: https://t.me/${chat.username}` : '';
     await ctx.reply(
       "🔗 Endi shu kanal/guruhning ODDIY foydalanuvchi bosishi mumkin bo'lgan havolasini (link) yuboring.\n" +
-        "Masalan: https://t.me/kanalim yoki https://t.me/+xxxxxxx (maxfiy kanal uchun invite link)."
+        "Masalan: https://t.me/kanalim yoki https://t.me/+xxxxxxx (maxfiy kanal uchun invite link)." +
+        hint
     );
     return;
   }
@@ -470,7 +604,7 @@ bot.on('message', async (ctx, next) => {
   // ---- 2) Kanal qo'shish: link kutilmoqda ----
   if (adminState.mode === 'ADD_CHANNEL_WAIT_LINK') {
     const link = msg.text && msg.text.trim();
-    if (!link || !link.startsWith('http')) {
+    if (!link || !/^https?:\/\/\S+$/.test(link)) {
       return ctx.reply('⚠️ Iltimos, to\'g\'ri havola (link) yuboring (http... bilan boshlanishi kerak).');
     }
 
@@ -490,11 +624,21 @@ bot.on('message', async (ctx, next) => {
 
   // ---- 3) Kino qo'shish: video kutilmoqda ----
   if (adminState.mode === 'ADD_MOVIE_WAIT_VIDEO') {
-    if (!msg.video) {
+    let fileId = null;
+    let fileType = 'video';
+    if (msg.video) {
+      fileId = msg.video.file_id;
+    } else if (msg.document && (msg.document.mime_type || '').startsWith('video/')) {
+      fileId = msg.document.file_id;
+      fileType = 'document';
+    }
+
+    if (!fileId) {
       return ctx.reply('⚠️ Iltimos, video fayl yuboring (caption bilan birga bo\'lishi mumkin).');
     }
 
-    adminState.temp.file_id = msg.video.file_id;
+    adminState.temp.file_id = fileId;
+    adminState.temp.file_type = fileType;
     adminState.temp.caption = msg.caption || '';
     adminState.mode = 'ADD_MOVIE_WAIT_CODE';
 
@@ -505,7 +649,7 @@ bot.on('message', async (ctx, next) => {
   // ---- 4) Kino qo'shish: kod kutilmoqda ----
   if (adminState.mode === 'ADD_MOVIE_WAIT_CODE') {
     const code = msg.text && msg.text.trim();
-    if (!code) {
+    if (!code || code.startsWith('/')) {
       return ctx.reply('⚠️ Iltimos, faqat matn (kod) yuboring.');
     }
 
@@ -517,6 +661,7 @@ bot.on('message', async (ctx, next) => {
     const movie = await Movie.create({
       code,
       file_id: adminState.temp.file_id,
+      file_type: adminState.temp.file_type,
       caption: adminState.temp.caption,
     });
 
@@ -534,7 +679,13 @@ bot.on('message', async (ctx, next) => {
   // ---- 5) Reklama: xabar kutilmoqda ----
   if (adminState.mode === 'BROADCAST_WAIT_MESSAGE') {
     resetAdminState();
-    await runBroadcast(ctx, msg.chat.id, msg.message_id);
+    if (broadcastRunning) {
+      return ctx.reply('⏳ Oldingi reklama hali yuborilmoqda.');
+    }
+    // MUHIM: await qilinmaydi. Aks holda webhook so'rovi uzoq vaqt ochiq qoladi,
+    // Telegram javob kelmadi deb update'ni qayta yuboradi va reklama
+    // foydalanuvchilarga bir necha marta boradi.
+    runBroadcast(msg.chat.id, msg.chat.id, msg.message_id);
     return;
   }
 
@@ -545,8 +696,7 @@ bot.on('message', async (ctx, next) => {
       return ctx.reply('⚠️ Iltimos, matn yuboring.');
     }
 
-    const code = adminState.temp.code;
-    const movie = await Movie.findOne({ code });
+    const movie = await Movie.findById(adminState.temp.movieId);
     if (!movie) {
       resetAdminState();
       return ctx.reply('⚠️ Kino topilmadi (o\'chirilgan bo\'lishi mumkin).');
@@ -558,12 +708,9 @@ bot.on('message', async (ctx, next) => {
 
     resetAdminState();
     await ctx.reply(
-      `✅ Kino izoh muvaffaqiyatli yangilandi!
-
-` +
-      `🔢 Kod: ${movie.code}
-` +
-      `📝 Yangi izoh: ${movie.caption ? movie.caption : '—'}`
+      `✅ Kino izoh muvaffaqiyatli yangilandi!\n\n` +
+        `🔢 Kod: ${movie.code}\n` +
+        `📝 Yangi izoh: ${movie.caption ? movie.caption : '—'}`
     );
     return;
   }
@@ -572,33 +719,48 @@ bot.on('message', async (ctx, next) => {
 });
 
 // ---------------------------------------------------------------------------
-// Oddiy foydalanuvchi: kino kodini qidirish
+// Kino kodini qidirish (oddiy foydalanuvchi ham, admin ham)
 // ---------------------------------------------------------------------------
+const CAPTION_LIMIT = 1024; // Telegram media caption limiti
+
 bot.on('text', async (ctx) => {
-  if (isAdmin(ctx)) return; // admin xabarlari yuqorida ishlandi
+  const code = ctx.message.text.trim();
+  if (code.startsWith('/')) return; // noma'lum buyruqlarni kod deb qidirmaymiz
 
-  await upsertUser(ctx.from.id);
+  const admin = isAdmin(ctx);
 
-  const { subscribed, notJoined } = await checkSubscription(bot, ctx.from.id);
-  if (!subscribed) {
-    const { text, keyboard } = buildSubscriptionMessage(notJoined);
-    return ctx.reply(text, keyboard);
+  if (!admin) {
+    await upsertUser(ctx.from.id);
+
+    const { subscribed, notJoined } = await checkSubscription(bot, ctx.from.id);
+    if (!subscribed) {
+      const { text, keyboard } = buildSubscriptionMessage(notJoined);
+      return ctx.reply(text, keyboard);
+    }
   }
 
-  const code = ctx.message.text.trim();
-  const movie = await Movie.findOne({ code });
+  // $inc — bir vaqtda ko'p so'rov kelganda ko'rishlar soni yo'qolmasligi uchun
+  // Admin tekshirib ko'rganda statistika buzilmasin
+  const movie = admin
+    ? await Movie.findOne({ code })
+    : await Movie.findOneAndUpdate({ code }, { $inc: { views: 1 } }, { new: true });
 
   if (!movie) {
     return ctx.reply("❌ Bunday kodga ega kino topilmadi. Kodni tekshirib qaytadan urinib ko'ring.");
   }
 
-  movie.views = (movie.views || 0) + 1;
-  await movie.save();
+  const suffix = `\n\n👁 Ko'rilgan: ${movie.views} marta`;
+  let baseCaption = movie.caption || `Kodi: ${movie.code}`;
+  if (baseCaption.length + suffix.length > CAPTION_LIMIT) {
+    baseCaption = baseCaption.slice(0, CAPTION_LIMIT - suffix.length - 1) + '…';
+  }
+  const caption = baseCaption + suffix;
 
-  const baseCaption = movie.caption || `Kodi: ${movie.code}`;
-  const caption = `${baseCaption}\n\n👁 Ko'rilgan: ${movie.views} marta`;
-
-  await ctx.replyWithVideo(movie.file_id, { caption });
+  if (movie.file_type === 'document') {
+    await ctx.replyWithDocument(movie.file_id, { caption });
+  } else {
+    await ctx.replyWithVideo(movie.file_id, { caption, supports_streaming: true });
+  }
 });
 
 module.exports = bot;
