@@ -22,7 +22,9 @@ async function checkSubscription(bot, userId) {
     try {
       const member = await bot.telegram.getChatMember(ch.id, userId);
       const badStatuses = ['left', 'kicked'];
-      if (!member || badStatuses.includes(member.status)) {
+      // 'restricted' holatida is_member=false bo'lsa, foydalanuvchi aslida a'zo emas
+      const restrictedNotMember = member && member.status === 'restricted' && member.is_member === false;
+      if (!member || badStatuses.includes(member.status) || restrictedNotMember) {
         notJoined.push(ch);
       }
     } catch (err) {
