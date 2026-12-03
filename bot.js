@@ -6,10 +6,16 @@ const { getSettings } = require('./settingsHelper');
 const { checkSubscription } = require('./checkSubscription');
 
 const BOT_TOKEN = process.env.BOT_TOKEN;
-const ADMIN_ID = Number(process.env.ADMIN_ID);
+// Bir nechta admin: ADMIN_ID ni vergul bilan ajratib yozing, masalan: ADMIN_ID=123456789,987654321
+const ADMIN_IDS = new Set(
+  String(process.env.ADMIN_IDS || process.env.ADMIN_ID || '')
+    .split(/[\s,;]+/)
+    .map(Number)
+    .filter((n) => Number.isInteger(n) && n > 0)
+);
 
 if (!BOT_TOKEN) throw new Error('BOT_TOKEN environment variable topilmadi');
-if (!ADMIN_ID) throw new Error('ADMIN_ID environment variable topilmadi');
+if (ADMIN_IDS.size === 0) throw new Error('ADMIN_ID environment variable topilmadi (bir nechta bo\'lsa vergul bilan ajrating)');
 
 // handlerTimeout: Infinity — uzoq ishlaydigan handlerlar (masalan, reklama) 90 soniyada uzilib qolmasin
 const bot = new Telegraf(BOT_TOKEN, { handlerTimeout: Infinity });
@@ -55,23 +61,42 @@ const isPrivate = (ctx) => ctx.chat && ctx.chat.type === 'private';
 
 // ---------------------------------------------------------------------------
 // Admin uchun oddiy holat-mashinasi (state machine).
-// Faqat ADMIN_ID ishlatadi, shuning uchun bitta global obyekt yetarli.
+// Har bir admin uchun alohida holat saqlanadi, shunda 2 ta admin bir vaqtda
+// ishlasa ham bir-birining jarayoniga (kino qo'shish, reklama va h.k.) xalaqit bermaydi.
 // ---------------------------------------------------------------------------
-const adminState = {
-  mode: null, // 'ADD_CHANNEL_WAIT_FORWARD' | 'ADD_CHANNEL_WAIT_LINK' | 'ADD_MOVIE_WAIT_VIDEO' | 'ADD_MOVIE_WAIT_CODE' | 'BROADCAST_WAIT_MESSAGE' | 'EDIT_CAPTION_WAIT_TEXT'
-  temp: {},
-};
+const adminStates = new Map(); // adminId -> { mode, temp }
+
+function getAdminState(userId) {
+  let st = adminStates.get(userId);
+  if (!st) {
+    st = { mode: null, temp: {} };
+    adminStates.set(userId, st);
+  }
+  return st;
+}
 
 let broadcastRunning = false;
 
-function resetAdminState() {
-  adminState.mode = null;
-  adminState.temp = {};
+function resetAdminState(ctx) {
+  const st = getAdminState(ctx.from.id);
+  st.mode = null;
+  st.temp = {};
 }
 
 function isAdmin(ctx) {
-  return Boolean(ctx.from && ctx.from.id === ADMIN_ID);
+  return Boolean(ctx.from && ADMIN_IDS.has(ctx.from.id));
 }
+
+// Har bir update uchun ctx.adminState — shu adminning o'z holati
+bot.use((ctx, next) => {
+  if (isAdmin(ctx)) {
+    Object.defineProperty(ctx, 'adminState', {
+      get: () => getAdminState(ctx.from.id),
+      configurable: true,
+    });
+  }
+  return next();
+});
 
 // ---------------------------------------------------------------------------
 // Global xato ushlagich.
@@ -168,13 +193,13 @@ function adminMainMenu() {
 
 bot.command('admin', async (ctx) => {
   if (!isAdmin(ctx)) return;
-  resetAdminState();
+  resetAdminState(ctx);
   await ctx.reply('🛠 Admin Panel', adminMainMenu());
 });
 
 bot.action('admin_back', async (ctx) => {
   if (!isAdmin(ctx)) return answerCb(ctx);
-  resetAdminState();
+  resetAdminState(ctx);
   await answerCb(ctx);
   await editOrReply(ctx, '🛠 Admin Panel', adminMainMenu());
 });
@@ -218,7 +243,7 @@ bot.action('admin_stats', async (ctx) => {
 bot.action('admin_subs_menu', async (ctx) => {
   if (!isAdmin(ctx)) return answerCb(ctx);
   await answerCb(ctx);
-  resetAdminState();
+  resetAdminState(ctx);
 
   const keyboard = Markup.inlineKeyboard([
     [Markup.button.callback("➕ Kanal/Guruh qo'shish", 'admin_add_channel')],
@@ -256,8 +281,8 @@ bot.action('admin_list_channels', async (ctx) => {
 bot.action('admin_add_channel', async (ctx) => {
   if (!isAdmin(ctx)) return answerCb(ctx);
   await answerCb(ctx);
-  resetAdminState();
-  adminState.mode = 'ADD_CHANNEL_WAIT_FORWARD';
+  resetAdminState(ctx);
+  ctx.adminState.mode = 'ADD_CHANNEL_WAIT_FORWARD';
 
   await ctx.reply(
     "➕ Kanal/Guruh qo'shish:\n\n" +
@@ -308,8 +333,8 @@ bot.action(/^remove_channel_(.+)$/, async (ctx) => {
 bot.action('admin_add_movie', async (ctx) => {
   if (!isAdmin(ctx)) return answerCb(ctx);
   await answerCb(ctx);
-  resetAdminState();
-  adminState.mode = 'ADD_MOVIE_WAIT_VIDEO';
+  resetAdminState(ctx);
+  ctx.adminState.mode = 'ADD_MOVIE_WAIT_VIDEO';
 
   await ctx.reply(
     "🎬 Kino qo'shish:\n\nVideoni (yoki video faylni dokument sifatida) caption (izoh) bilan birga shu yerga yuboring.\n\nBekor qilish uchun /admin yuboring."
@@ -435,9 +460,9 @@ bot.action(/^movie_edit_caption_([a-f0-9]{24})$/, async (ctx) => {
   const movie = await Movie.findById(ctx.match[1]);
   if (!movie) return ctx.reply('⚠️ Kino topilmadi.');
 
-  resetAdminState();
-  adminState.mode = 'EDIT_CAPTION_WAIT_TEXT';
-  adminState.temp.movieId = String(movie._id);
+  resetAdminState(ctx);
+  ctx.adminState.mode = 'EDIT_CAPTION_WAIT_TEXT';
+  ctx.adminState.temp.movieId = String(movie._id);
 
   const currentCaption = movie.caption ? movie.caption : '—';
   await ctx.reply(
@@ -459,8 +484,8 @@ bot.action('admin_broadcast', async (ctx) => {
     return ctx.reply('⏳ Oldingi reklama hali yuborilmoqda. Tugashini kuting.');
   }
 
-  resetAdminState();
-  adminState.mode = 'BROADCAST_WAIT_MESSAGE';
+  resetAdminState(ctx);
+  ctx.adminState.mode = 'BROADCAST_WAIT_MESSAGE';
 
   await ctx.reply(
     "✉️ Reklama xabarini yuboring (matn, rasm, video — istalgan turdagi xabar).\n" +
@@ -551,14 +576,14 @@ async function resolveChannelFromMessage(msg) {
 // (Bu handler oddiy foydalanuvchi xabarlaridan OLDIN ishlashi kerak)
 // ---------------------------------------------------------------------------
 bot.on('message', async (ctx, next) => {
-  if (!isAdmin(ctx) || !isPrivate(ctx) || !adminState.mode) {
+  if (!isAdmin(ctx) || !isPrivate(ctx) || !ctx.adminState.mode) {
     return next();
   }
 
   const msg = ctx.message;
 
   // ---- 1) Kanal qo'shish: forward yoki ID kutilmoqda ----
-  if (adminState.mode === 'ADD_CHANNEL_WAIT_FORWARD') {
+  if (ctx.adminState.mode === 'ADD_CHANNEL_WAIT_FORWARD') {
     const chat = await resolveChannelFromMessage(msg);
     if (!chat) {
       return ctx.reply(
@@ -583,14 +608,14 @@ bot.on('message', async (ctx, next) => {
 
     const settings = await getSettings();
     if (settings.channels.some((ch) => ch.id === String(chat.id))) {
-      resetAdminState();
+      resetAdminState(ctx);
       return ctx.reply("ℹ️ Bu kanal/guruh allaqachon ro'yxatda bor.");
     }
 
-    adminState.temp.channelId = String(chat.id);
-    adminState.temp.channelTitle = chat.title || chat.username || 'Nomsiz';
-    adminState.temp.channelType = chat.type === 'channel' ? 'channel' : 'group';
-    adminState.mode = 'ADD_CHANNEL_WAIT_LINK';
+    ctx.adminState.temp.channelId = String(chat.id);
+    ctx.adminState.temp.channelTitle = chat.title || chat.username || 'Nomsiz';
+    ctx.adminState.temp.channelType = chat.type === 'channel' ? 'channel' : 'group';
+    ctx.adminState.mode = 'ADD_CHANNEL_WAIT_LINK';
 
     const hint = chat.username ? `\n\nOchiq kanal uchun: https://t.me/${chat.username}` : '';
     await ctx.reply(
@@ -602,7 +627,7 @@ bot.on('message', async (ctx, next) => {
   }
 
   // ---- 2) Kanal qo'shish: link kutilmoqda ----
-  if (adminState.mode === 'ADD_CHANNEL_WAIT_LINK') {
+  if (ctx.adminState.mode === 'ADD_CHANNEL_WAIT_LINK') {
     const link = msg.text && msg.text.trim();
     if (!link || !/^https?:\/\/\S+$/.test(link)) {
       return ctx.reply('⚠️ Iltimos, to\'g\'ri havola (link) yuboring (http... bilan boshlanishi kerak).');
@@ -610,20 +635,20 @@ bot.on('message', async (ctx, next) => {
 
     const settings = await getSettings();
     settings.channels.push({
-      id: adminState.temp.channelId,
-      title: adminState.temp.channelTitle,
+      id: ctx.adminState.temp.channelId,
+      title: ctx.adminState.temp.channelTitle,
       link,
-      type: adminState.temp.channelType,
+      type: ctx.adminState.temp.channelType,
     });
     await settings.save();
 
-    await ctx.reply(`✅ "${adminState.temp.channelTitle}" majburiy obuna ro'yxatiga qo'shildi.`);
-    resetAdminState();
+    await ctx.reply(`✅ "${ctx.adminState.temp.channelTitle}" majburiy obuna ro'yxatiga qo'shildi.`);
+    resetAdminState(ctx);
     return;
   }
 
   // ---- 3) Kino qo'shish: video kutilmoqda ----
-  if (adminState.mode === 'ADD_MOVIE_WAIT_VIDEO') {
+  if (ctx.adminState.mode === 'ADD_MOVIE_WAIT_VIDEO') {
     let fileId = null;
     let fileType = 'video';
     if (msg.video) {
@@ -637,17 +662,17 @@ bot.on('message', async (ctx, next) => {
       return ctx.reply('⚠️ Iltimos, video fayl yuboring (caption bilan birga bo\'lishi mumkin).');
     }
 
-    adminState.temp.file_id = fileId;
-    adminState.temp.file_type = fileType;
-    adminState.temp.caption = msg.caption || '';
-    adminState.mode = 'ADD_MOVIE_WAIT_CODE';
+    ctx.adminState.temp.file_id = fileId;
+    ctx.adminState.temp.file_type = fileType;
+    ctx.adminState.temp.caption = msg.caption || '';
+    ctx.adminState.mode = 'ADD_MOVIE_WAIT_CODE';
 
     await ctx.reply("🔢 Endi shu kino uchun KOD kiriting (masalan: 1001):");
     return;
   }
 
   // ---- 4) Kino qo'shish: kod kutilmoqda ----
-  if (adminState.mode === 'ADD_MOVIE_WAIT_CODE') {
+  if (ctx.adminState.mode === 'ADD_MOVIE_WAIT_CODE') {
     const code = msg.text && msg.text.trim();
     if (!code || code.startsWith('/')) {
       return ctx.reply('⚠️ Iltimos, faqat matn (kod) yuboring.');
@@ -660,9 +685,9 @@ bot.on('message', async (ctx, next) => {
 
     const movie = await Movie.create({
       code,
-      file_id: adminState.temp.file_id,
-      file_type: adminState.temp.file_type,
-      caption: adminState.temp.caption,
+      file_id: ctx.adminState.temp.file_id,
+      file_type: ctx.adminState.temp.file_type,
+      caption: ctx.adminState.temp.caption,
     });
 
     await ctx.reply(
@@ -672,13 +697,13 @@ bot.on('message', async (ctx, next) => {
         `👁 Ko'rilgan: 0 marta`
     );
 
-    resetAdminState();
+    resetAdminState(ctx);
     return;
   }
 
   // ---- 5) Reklama: xabar kutilmoqda ----
-  if (adminState.mode === 'BROADCAST_WAIT_MESSAGE') {
-    resetAdminState();
+  if (ctx.adminState.mode === 'BROADCAST_WAIT_MESSAGE') {
+    resetAdminState(ctx);
     if (broadcastRunning) {
       return ctx.reply('⏳ Oldingi reklama hali yuborilmoqda.');
     }
@@ -690,15 +715,15 @@ bot.on('message', async (ctx, next) => {
   }
 
   // ---- 6) Kino izohini o'zgartirish: yangi izoh kutilmoqda ----
-  if (adminState.mode === 'EDIT_CAPTION_WAIT_TEXT') {
+  if (ctx.adminState.mode === 'EDIT_CAPTION_WAIT_TEXT') {
     const newCaption = msg.text && msg.text.trim();
     if (!newCaption) {
       return ctx.reply('⚠️ Iltimos, matn yuboring.');
     }
 
-    const movie = await Movie.findById(adminState.temp.movieId);
+    const movie = await Movie.findById(ctx.adminState.temp.movieId);
     if (!movie) {
-      resetAdminState();
+      resetAdminState(ctx);
       return ctx.reply('⚠️ Kino topilmadi (o\'chirilgan bo\'lishi mumkin).');
     }
 
@@ -706,7 +731,7 @@ bot.on('message', async (ctx, next) => {
     movie.caption = newCaption === '-' ? '' : newCaption;
     await movie.save();
 
-    resetAdminState();
+    resetAdminState(ctx);
     await ctx.reply(
       `✅ Kino izoh muvaffaqiyatli yangilandi!\n\n` +
         `🔢 Kod: ${movie.code}\n` +
