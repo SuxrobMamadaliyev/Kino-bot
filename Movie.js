@@ -4,13 +4,17 @@ const movieSchema = new mongoose.Schema({
   code: {
     type: String,
     required: true,
-    unique: true,
+    unique: true, // unique o'zi indeks yaratadi
     trim: true,
-    index: true,
   },
   file_id: {
     type: String,
     required: true,
+  },
+  file_type: {
+    type: String,
+    enum: ['video', 'document'],
+    default: 'video', // eski yozuvlar uchun ham to'g'ri ishlaydi
   },
   caption: {
     type: String,
