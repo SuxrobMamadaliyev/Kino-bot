@@ -15,6 +15,16 @@ const userSchema = new mongoose.Schema({
     type: Date,
     default: Date.now,
   },
+  // ⭐ Saqlangan (sevimli) kinolar
+  favorites: {
+    type: [{ type: mongoose.Schema.Types.ObjectId, ref: 'Movie' }],
+    default: [],
+  },
+  // Obuna bo'lmagan paytda yozgan kodi/nomi — "Tekshirish"dan keyin avtomatik yuboriladi
+  pendingQuery: {
+    type: String,
+    default: '',
+  },
 });
 
 module.exports = mongoose.model('User', userSchema);
