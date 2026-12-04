@@ -16,6 +16,13 @@ const movieSchema = new mongoose.Schema({
     enum: ['video', 'document'],
     default: 'video', // eski yozuvlar uchun ham to'g'ri ishlaydi
   },
+  // Kino nomi (nom bo'yicha qidiruv uchun). Eski kinolarda bo'sh bo'lishi mumkin —
+  // u holda qidiruv izoh (caption) bo'yicha ham ishlaydi.
+  title: {
+    type: String,
+    default: '',
+    trim: true,
+  },
   caption: {
     type: String,
     default: '',
