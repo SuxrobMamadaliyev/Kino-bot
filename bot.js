@@ -55,6 +55,17 @@ async function editOrReply(ctx, text, extra = {}) {
   }
 }
 
+const escapeRegex = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+// Kinoning ko'rinadigan nomi: title -> izohning birinchi qatori -> "Kino <kod>"
+function movieName(m) {
+  if (m.title) return m.title;
+  const firstLine = String(m.caption || '').split('\n').find((l) => l.trim());
+  return firstLine ? firstLine.trim() : `Kino ${m.code}`;
+}
+
+const shortLabel = (s, n = 32) => (s.length > n ? s.slice(0, n - 1) + '…' : s);
+
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const isPrivate = (ctx) => ctx.chat && ctx.chat.type === 'private';
@@ -148,20 +159,46 @@ function buildSubscriptionMessage(notJoined) {
 }
 
 // ---------------------------------------------------------------------------
+// Pastki doimiy menyu (reply keyboard)
+// ---------------------------------------------------------------------------
+const BTN = {
+  search: '🔍 Qidirish',
+  top: '🔥 Top kinolar',
+  fresh: '🆕 Yangi kinolar',
+  saved: '⭐ Saqlanganlar',
+};
+
+const mainMenu = Markup.keyboard([
+  [BTN.search, BTN.top],
+  [BTN.fresh, BTN.saved],
+]).resize();
+
+const WELCOME_TEXT =
+  '🎬 Xush kelibsiz!\n\nKino <b>kodini</b> yoki <b>nomini</b> yuboring — men topib beraman.\n' +
+  'Pastdagi menyudan ham foydalanishingiz mumkin 👇';
+
+// Obuna tekshiruvi. Obuna bo'lmasa xabar chiqaradi va false qaytaradi.
+// `pending` — foydalanuvchi yozgan kod/nom: obuna bo'lgach "Tekshirish" bosilsa avtomatik yuboriladi.
+async function requireSubscription(ctx, pending = '') {
+  if (isAdmin(ctx)) return true;
+  await upsertUser(ctx.from.id);
+
+  const { subscribed, notJoined } = await checkSubscription(bot, ctx.from.id);
+  if (subscribed) return true;
+
+  await User.updateOne({ telegramId: ctx.from.id }, { $set: { pendingQuery: pending } });
+  const { text, keyboard } = buildSubscriptionMessage(notJoined);
+  await ctx.reply(text, keyboard);
+  return false;
+}
+
+// ---------------------------------------------------------------------------
 // /start
 // ---------------------------------------------------------------------------
 bot.start(async (ctx) => {
   await upsertUser(ctx.from.id);
-
-  const { subscribed, notJoined } = await checkSubscription(bot, ctx.from.id);
-  if (!subscribed) {
-    const { text, keyboard } = buildSubscriptionMessage(notJoined);
-    return ctx.reply(text, keyboard);
-  }
-
-  return ctx.reply(
-    '🎬 Xush kelibsiz!\n\nKino kodini yuboring, men sizga kerakli videoni topib beraman.'
-  );
+  if (!(await requireSubscription(ctx))) return;
+  return ctx.reply(WELCOME_TEXT, { parse_mode: 'HTML', ...mainMenu });
 });
 
 // "✅ Tekshirish" tugmasi
@@ -175,7 +212,20 @@ bot.action('check_subscription', async (ctx) => {
   }
 
   await answerCb(ctx);
-  return editOrReply(ctx, '✅ Rahmat! Endi kino kodini yuborishingiz mumkin.');
+
+  // Obunadan oldin yozgan kodi/nomini olib, bazadan tozalaymiz (bir marta ishlashi uchun)
+  const prev = await User.findOneAndUpdate(
+    { telegramId: ctx.from.id },
+    { $set: { pendingQuery: '', status: 'active' } },
+    { new: false }
+  ).lean();
+  const pending = prev && prev.pendingQuery;
+
+  await editOrReply(ctx, '✅ Rahmat! Obuna tasdiqlandi.');
+  await ctx.reply(WELCOME_TEXT, { parse_mode: 'HTML', ...mainMenu });
+
+  // Foydalanuvchi qaytadan kod yozmasligi uchun — avvalgi so'rovini shu yerning o'zida bajaramiz
+  if (pending) await handleQuery(ctx, pending);
 });
 
 // ---------------------------------------------------------------------------
@@ -371,7 +421,7 @@ async function renderMoviesListPage(page) {
     'Tafsilot va o\'chirish uchun kodni bosing:';
 
   const movieButtons = movies.map((m) => [
-    Markup.button.callback(`🎬 ${m.code} — 👁 ${m.views || 0}`, `movie_detail_${m._id}`),
+    Markup.button.callback(`🎬 ${m.code} · ${shortLabel(movieName(m), 24)} · 👁 ${m.views || 0}`, `movie_detail_${m._id}`),
   ]);
 
   const navRow = [];
@@ -406,11 +456,13 @@ bot.action(/^movie_detail_([a-f0-9]{24})$/, async (ctx) => {
   const text =
     `🎬 <b>Kino tafsiloti</b>\n\n` +
     `🔢 Kod: ${esc(movie.code)}\n` +
+    `🏷 Nom: ${esc(movieName(movie))}\n` +
     `👁 Ko'rilgan: ${movie.views || 0} marta\n` +
     `📝 Izoh: ${movie.caption ? esc(movie.caption) : '—'}\n` +
     `🗓 Qo'shilgan: ${movie.createdAt.toLocaleDateString('uz-UZ')}`;
 
   const keyboard = Markup.inlineKeyboard([
+    [Markup.button.callback('🏷 Nomni o\'zgartirish', `movie_edit_title_${movie._id}`)],
     [Markup.button.callback('✏️ Izohni o\'zgartirish', `movie_edit_caption_${movie._id}`)],
     [Markup.button.callback("🗑 O'chirish", `movie_delete_${movie._id}`)],
     [Markup.button.callback('⬅️ Ro\'yxatga qaytish', 'admin_movies_list_0')],
@@ -450,6 +502,26 @@ bot.action(/^movie_delconfirm_([a-f0-9]{24})$/, async (ctx) => {
 
   const { text, keyboard } = await renderMoviesListPage(0);
   await ctx.reply(text, { parse_mode: 'HTML', ...keyboard });
+});
+
+// 🏷 Kino nomini o'zgartirish - boshlash
+bot.action(/^movie_edit_title_([a-f0-9]{24})$/, async (ctx) => {
+  if (!isAdmin(ctx)) return answerCb(ctx);
+  await answerCb(ctx);
+
+  const movie = await Movie.findById(ctx.match[1]);
+  if (!movie) return ctx.reply('⚠️ Kino topilmadi.');
+
+  resetAdminState(ctx);
+  ctx.adminState.mode = 'EDIT_TITLE_WAIT_TEXT';
+  ctx.adminState.temp.movieId = String(movie._id);
+
+  await ctx.reply(
+    `🏷 "${movie.code}" kinosi uchun yangi NOM yuboring.\n\n` +
+      `Hozirgi nom: ${movieName(movie)}\n\n` +
+      `Nomni o'chirish uchun - (tire) yuboring.\n` +
+      `Bekor qilish uchun /admin yuboring.`
+  );
 });
 
 // ✏️ Kino izohini o'zgartirish - boshlash
@@ -683,8 +755,32 @@ bot.on('message', async (ctx, next) => {
       return ctx.reply('⚠️ Bu kod allaqachon mavjud. Boshqa kod kiriting:');
     }
 
+    ctx.adminState.temp.code = code;
+    ctx.adminState.mode = 'ADD_MOVIE_WAIT_TITLE';
+    await ctx.reply(
+      "🏷 Endi kino NOMINI yuboring (foydalanuvchilar nom bo'yicha qidirishi uchun).\n\n" +
+        "- (tire) yuborsangiz, izohning birinchi qatori nom bo'ladi."
+    );
+    return;
+  }
+
+  // ---- 4b) Kino qo'shish: nom kutilmoqda ----
+  if (ctx.adminState.mode === 'ADD_MOVIE_WAIT_TITLE') {
+    const rawTitle = msg.text && msg.text.trim();
+    if (!rawTitle || rawTitle.startsWith('/')) {
+      return ctx.reply('⚠️ Iltimos, matn (nom) yuboring yoki - (tire) yuboring.');
+    }
+
+    // Kod shu orada band qilinib qolgan bo'lishi mumkin (ikki admin bir vaqtda ishlaganda)
+    const code = ctx.adminState.temp.code;
+    if (await Movie.findOne({ code })) {
+      ctx.adminState.mode = 'ADD_MOVIE_WAIT_CODE';
+      return ctx.reply('⚠️ Bu kod endi band bo\'lib qoldi. Boshqa kod kiriting:');
+    }
+
     const movie = await Movie.create({
       code,
+      title: rawTitle === '-' ? '' : rawTitle.slice(0, 100),
       file_id: ctx.adminState.temp.file_id,
       file_type: ctx.adminState.temp.file_type,
       caption: ctx.adminState.temp.caption,
@@ -693,6 +789,7 @@ bot.on('message', async (ctx, next) => {
     await ctx.reply(
       `✅ Kino bazaga saqlandi!\n\n` +
         `🔢 Kod: ${movie.code}\n` +
+        `🏷 Nom: ${movieName(movie)}\n` +
         `📝 Izoh: ${movie.caption ? movie.caption : '—'}\n` +
         `👁 Ko'rilgan: 0 marta`
     );
@@ -715,6 +812,25 @@ bot.on('message', async (ctx, next) => {
   }
 
   // ---- 6) Kino izohini o'zgartirish: yangi izoh kutilmoqda ----
+  if (ctx.adminState.mode === 'EDIT_TITLE_WAIT_TEXT') {
+    const newTitle = msg.text && msg.text.trim();
+    if (!newTitle || newTitle.startsWith('/')) {
+      return ctx.reply('⚠️ Iltimos, matn yuboring.');
+    }
+
+    const movie = await Movie.findById(ctx.adminState.temp.movieId);
+    if (!movie) {
+      resetAdminState(ctx);
+      return ctx.reply('⚠️ Kino topilmadi (o\'chirilgan bo\'lishi mumkin).');
+    }
+
+    movie.title = newTitle === '-' ? '' : newTitle.slice(0, 100);
+    await movie.save();
+
+    resetAdminState(ctx);
+    return ctx.reply(`✅ Kino nomi yangilandi!\n\n🔢 Kod: ${movie.code}\n🏷 Nom: ${movieName(movie)}`);
+  }
+
   if (ctx.adminState.mode === 'EDIT_CAPTION_WAIT_TEXT') {
     const newCaption = msg.text && msg.text.trim();
     if (!newCaption) {
@@ -744,48 +860,234 @@ bot.on('message', async (ctx, next) => {
 });
 
 // ---------------------------------------------------------------------------
-// Kino kodini qidirish (oddiy foydalanuvchi ham, admin ham)
+// Kinoni yuborish (kod, nom qidiruvi, ro'yxatdagi tugmalar uchun umumiy)
 // ---------------------------------------------------------------------------
 const CAPTION_LIMIT = 1024; // Telegram media caption limiti
+const MAX_FAVORITES = 100;
+const SEARCH_LIMIT = 10;
+const LIST_PER_PAGE = 8;
 
-bot.on('text', async (ctx) => {
-  const code = ctx.message.text.trim();
-  if (code.startsWith('/')) return; // noma'lum buyruqlarni kod deb qidirmaymiz
+const NOT_FOUND_TEXT =
+  "❌ Bunday kino topilmadi.\n\nKino kodini yoki nomini tekshirib, qaytadan urinib ko'ring. " +
+  "Yoki pastdagi menyudan 🔥 Top / 🆕 Yangi kinolarni ko'ring.";
 
-  const admin = isAdmin(ctx);
+function favKeyboard(movieId, isFav) {
+  return Markup.inlineKeyboard([
+    [
+      Markup.button.callback(
+        isFav ? '❌ Saqlanganlardan olib tashlash' : '⭐ Saqlash',
+        `fav_${movieId}`
+      ),
+    ],
+  ]);
+}
 
-  if (!admin) {
-    await upsertUser(ctx.from.id);
+// Kinoni topib, (admin bo'lmasa) ko'rishlar sonini oshiradi.
+// $inc — bir vaqtda ko'p so'rov kelganda ko'rishlar soni yo'qolmasligi uchun.
+// Admin tekshirib ko'rganda statistika buzilmasin.
+async function findMovieForView(ctx, filter) {
+  return isAdmin(ctx)
+    ? Movie.findOne(filter).lean()
+    : Movie.findOneAndUpdate(filter, { $inc: { views: 1 } }, { new: true }).lean();
+}
 
-    const { subscribed, notJoined } = await checkSubscription(bot, ctx.from.id);
-    if (!subscribed) {
-      const { text, keyboard } = buildSubscriptionMessage(notJoined);
-      return ctx.reply(text, keyboard);
-    }
-  }
-
-  // $inc — bir vaqtda ko'p so'rov kelganda ko'rishlar soni yo'qolmasligi uchun
-  // Admin tekshirib ko'rganda statistika buzilmasin
-  const movie = admin
-    ? await Movie.findOne({ code })
-    : await Movie.findOneAndUpdate({ code }, { $inc: { views: 1 } }, { new: true });
-
-  if (!movie) {
-    return ctx.reply("❌ Bunday kodga ega kino topilmadi. Kodni tekshirib qaytadan urinib ko'ring.");
-  }
-
+async function sendMovie(ctx, movie) {
   const suffix = `\n\n👁 Ko'rilgan: ${movie.views} marta`;
-  let baseCaption = movie.caption || `Kodi: ${movie.code}`;
+  let baseCaption =
+    movie.caption || (movie.title ? `${movie.title}\nKodi: ${movie.code}` : `Kodi: ${movie.code}`);
   if (baseCaption.length + suffix.length > CAPTION_LIMIT) {
     baseCaption = baseCaption.slice(0, CAPTION_LIMIT - suffix.length - 1) + '…';
   }
   const caption = baseCaption + suffix;
 
+  const user = await User.findOne({ telegramId: ctx.from.id }).select('favorites').lean();
+  const isFav = Boolean(user && (user.favorites || []).some((f) => String(f) === String(movie._id)));
+  const keyboard = favKeyboard(movie._id, isFav);
+
   if (movie.file_type === 'document') {
-    await ctx.replyWithDocument(movie.file_id, { caption });
+    await ctx.replyWithDocument(movie.file_id, { caption, ...keyboard });
   } else {
-    await ctx.replyWithVideo(movie.file_id, { caption, supports_streaming: true });
+    await ctx.replyWithVideo(movie.file_id, { caption, supports_streaming: true, ...keyboard });
   }
+}
+
+// Foydalanuvchi yozgan matnni qayta ishlash: avval aniq KOD, keyin NOM bo'yicha qidiruv
+async function handleQuery(ctx, query) {
+  const byCode = await findMovieForView(ctx, { code: query });
+  if (byCode) return sendMovie(ctx, byCode);
+
+  if (query.length < 2) return ctx.reply(NOT_FOUND_TEXT);
+
+  // Nom (yoki eski kinolar uchun izoh) bo'yicha qidiruv
+  const rx = new RegExp(escapeRegex(query), 'i');
+  const found = await Movie.find({ $or: [{ title: rx }, { caption: rx }] })
+    .sort({ views: -1, createdAt: -1 })
+    .limit(SEARCH_LIMIT)
+    .lean();
+
+  if (found.length === 0) return ctx.reply(NOT_FOUND_TEXT);
+
+  if (found.length === 1) {
+    const one = await findMovieForView(ctx, { _id: found[0]._id });
+    return one ? sendMovie(ctx, one) : ctx.reply(NOT_FOUND_TEXT);
+  }
+
+  const buttons = found.map((m) => [
+    Markup.button.callback(`🎬 ${shortLabel(movieName(m), 32)} · ${m.code}`, `m_${m._id}`),
+  ]);
+  return ctx.reply(`🔎 "${query}" bo'yicha ${found.length} ta natija topildi.\nKerakli kinoni tanlang:`, {
+    ...Markup.inlineKeyboard(buttons),
+  });
+}
+
+// Ro'yxatdagi / qidiruv natijasidagi tugma bosilganda kinoni yuborish
+bot.action(/^m_([a-f0-9]{24})$/, async (ctx) => {
+  await answerCb(ctx);
+  if (!(await requireSubscription(ctx))) return;
+
+  const movie = await findMovieForView(ctx, { _id: ctx.match[1] });
+  if (!movie) return ctx.reply("⚠️ Bu kino topilmadi (o'chirilgan bo'lishi mumkin).");
+  return sendMovie(ctx, movie);
+});
+
+// ---------------------------------------------------------------------------
+// ⭐ Saqlash / olib tashlash
+// ---------------------------------------------------------------------------
+bot.action(/^fav_([a-f0-9]{24})$/, async (ctx) => {
+  const movieId = ctx.match[1];
+  const telegramId = ctx.from.id;
+
+  const exists = await Movie.exists({ _id: movieId });
+  if (!exists) return answerCb(ctx, '⚠️ Bu kino topilmadi');
+
+  const user = await User.findOne({ telegramId }).select('favorites').lean();
+  const favs = (user && user.favorites) || [];
+  const has = favs.some((f) => String(f) === movieId);
+
+  if (has) {
+    await User.updateOne({ telegramId }, { $pull: { favorites: movieId } });
+  } else {
+    if (favs.length >= MAX_FAVORITES) {
+      return answerCb(ctx, `⚠️ Saqlanganlar ${MAX_FAVORITES} tadan oshmasligi kerak. Avval bittasini olib tashlang.`);
+    }
+    await User.updateOne({ telegramId }, { $addToSet: { favorites: movieId } }, { upsert: true });
+  }
+
+  await answerCb(ctx, has ? '❌ Saqlanganlardan olib tashlandi' : '⭐ Saqlandi');
+  try {
+    await ctx.editMessageReplyMarkup(favKeyboard(movieId, !has).reply_markup);
+  } catch (e) {
+    /* xabar o'zgarmagan yoki eskirgan — e'tiborsiz */
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 🆕 Yangi / 🔥 Top / ⭐ Saqlanganlar ro'yxatlari (sahifalangan)
+// ---------------------------------------------------------------------------
+const LIST_TITLES = {
+  fresh: '🆕 Yangi kinolar',
+  top: "🔥 Eng ko'p ko'rilgan kinolar",
+  saved: '⭐ Saqlangan kinolar',
+};
+
+const LIST_EMPTY = {
+  fresh: "🆕 Hozircha kino yo'q.",
+  top: "🔥 Hozircha kino yo'q.",
+  saved: "⭐ Saqlanganlar ro'yxati bo'sh.\n\nKino ostidagi «⭐ Saqlash» tugmasini bossangiz, shu yerda paydo bo'ladi.",
+};
+
+async function renderUserList(kind, page, telegramId) {
+  let total = 0;
+  let items = [];
+
+  if (kind === 'saved') {
+    const user = await User.findOne({ telegramId }).select('favorites').lean();
+    const ids = ((user && user.favorites) || []).map(String).reverse(); // oxirgi saqlangani birinchi
+    const docs = await Movie.find({ _id: { $in: ids } }).lean();
+    const byId = new Map(docs.map((d) => [String(d._id), d]));
+    const all = ids.map((id) => byId.get(id)).filter(Boolean); // o'chirilgan kinolar tushib qoladi
+    total = all.length;
+    const safePage = Math.min(Math.max(page, 0), Math.max(0, Math.ceil(total / LIST_PER_PAGE) - 1));
+    page = safePage;
+    items = all.slice(page * LIST_PER_PAGE, (page + 1) * LIST_PER_PAGE);
+  } else {
+    total = await Movie.countDocuments({});
+    const safePage = Math.min(Math.max(page, 0), Math.max(0, Math.ceil(total / LIST_PER_PAGE) - 1));
+    page = safePage;
+    const sort = kind === 'top' ? { views: -1, createdAt: -1 } : { createdAt: -1 };
+    items = await Movie.find({}).sort(sort).skip(page * LIST_PER_PAGE).limit(LIST_PER_PAGE).lean();
+  }
+
+  if (total === 0 || items.length === 0) {
+    return { text: LIST_EMPTY[kind], keyboard: null };
+  }
+
+  const totalPages = Math.ceil(total / LIST_PER_PAGE);
+  const text = `<b>${LIST_TITLES[kind]}</b> (${total} ta, sahifa ${page + 1}/${totalPages})\n\nKerakli kinoni tanlang:`;
+
+  const buttons = items.map((m, i) => {
+    const name = shortLabel(movieName(m), 30);
+    const label =
+      kind === 'top'
+        ? `${page * LIST_PER_PAGE + i + 1}. ${name} · 👁 ${m.views || 0}`
+        : `🎬 ${name} · ${m.code}`;
+    return [Markup.button.callback(label, `m_${m._id}`)];
+  });
+
+  const nav = [];
+  if (page > 0) nav.push(Markup.button.callback('⬅️', `list_${kind}_${page - 1}`));
+  if (page < totalPages - 1) nav.push(Markup.button.callback('➡️', `list_${kind}_${page + 1}`));
+  if (nav.length) buttons.push(nav);
+
+  return { text, keyboard: Markup.inlineKeyboard(buttons) };
+}
+
+async function showUserList(ctx, kind, page, edit) {
+  const { text, keyboard } = await renderUserList(kind, page, ctx.from.id);
+  const extra = { parse_mode: 'HTML', ...(keyboard || {}) };
+  return edit ? editOrReply(ctx, text, extra) : ctx.reply(text, extra);
+}
+
+bot.action(/^list_(fresh|top|saved)_(\d+)$/, async (ctx) => {
+  await answerCb(ctx);
+  if (!(await requireSubscription(ctx))) return;
+  await showUserList(ctx, ctx.match[1], Number(ctx.match[2]) || 0, true);
+});
+
+// ---------------------------------------------------------------------------
+// Pastki menyu tugmalari (oddiy matndan OLDIN ro'yxatdan o'tishi kerak)
+// ---------------------------------------------------------------------------
+bot.hears(BTN.search, async (ctx) => {
+  if (!(await requireSubscription(ctx))) return;
+  return ctx.reply('🔍 Kino kodini yoki nomini yozib yuboring:', mainMenu);
+});
+
+bot.hears(BTN.top, async (ctx) => {
+  if (!(await requireSubscription(ctx))) return;
+  return showUserList(ctx, 'top', 0, false);
+});
+
+bot.hears(BTN.fresh, async (ctx) => {
+  if (!(await requireSubscription(ctx))) return;
+  return showUserList(ctx, 'fresh', 0, false);
+});
+
+bot.hears(BTN.saved, async (ctx) => {
+  if (!(await requireSubscription(ctx))) return;
+  return showUserList(ctx, 'saved', 0, false);
+});
+
+// ---------------------------------------------------------------------------
+// Kino kodi yoki nomini qidirish (oddiy foydalanuvchi ham, admin ham)
+// ---------------------------------------------------------------------------
+bot.on('text', async (ctx) => {
+  const query = ctx.message.text.trim();
+  if (!query || query.startsWith('/')) return; // noma'lum buyruqlarni qidirmaymiz
+
+  // Obuna bo'lmasa, yozgan so'rovi saqlanadi va "Tekshirish"dan keyin avtomatik bajariladi
+  if (!(await requireSubscription(ctx, query.slice(0, 100)))) return;
+
+  await handleQuery(ctx, query);
 });
 
 module.exports = bot;
