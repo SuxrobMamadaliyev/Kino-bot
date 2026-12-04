@@ -2,6 +2,7 @@ const { Telegraf, Markup } = require('telegraf');
 
 const Movie = require('./Movie');
 const User = require('./User');
+const Admin = require('./Admin');
 const { getSettings } = require('./settingsHelper');
 const { checkSubscription } = require('./checkSubscription');
 
@@ -94,7 +95,33 @@ function resetAdminState(ctx) {
   st.temp = {};
 }
 
+// Panel orqali qo'shilgan adminlar xotirada (cache) turadi, o'zgarganda yangilanadi
+const dbAdminIds = new Set();
+let dbAdminsLoaded = false;
+
+async function loadDbAdmins() {
+  try {
+    const list = await Admin.find({}).select('telegramId').lean();
+    dbAdminIds.clear();
+    list.forEach((a) => dbAdminIds.add(a.telegramId));
+    dbAdminsLoaded = true;
+  } catch (err) {
+    console.error('⚠️ Adminlarni yuklashda xato:', err.message);
+  }
+}
+
+bot.use(async (ctx, next) => {
+  if (!dbAdminsLoaded) await loadDbAdmins();
+  return next();
+});
+
+// .env dagi (asosiy) yoki panel orqali qo'shilgan admin
 function isAdmin(ctx) {
+  return Boolean(ctx.from && (ADMIN_IDS.has(ctx.from.id) || dbAdminIds.has(ctx.from.id)));
+}
+
+// Faqat .env dagi adminlar boshqa adminlarni qo'sha/o'chira oladi
+function isMainAdmin(ctx) {
   return Boolean(ctx.from && ADMIN_IDS.has(ctx.from.id));
 }
 
@@ -236,8 +263,11 @@ function adminMainMenu() {
     [Markup.button.callback('📊 Statistika', 'admin_stats')],
     [Markup.button.callback('📢 Majburiy Obuna', 'admin_subs_menu')],
     [Markup.button.callback('🎬 Kino qo\'shish', 'admin_add_movie')],
+    [Markup.button.callback('📥 Ko\'p kino qo\'shish', 'admin_bulk_add')],
     [Markup.button.callback('🗂 Kinolar ro\'yxati', 'admin_movies_list_0')],
     [Markup.button.callback('✉️ Reklama yuborish', 'admin_broadcast')],
+    [Markup.button.callback('👮 Adminlar', 'admin_admins')],
+    [Markup.button.callback('💾 Zaxira nusxa', 'admin_backup')],
   ]);
 }
 
@@ -261,25 +291,40 @@ bot.action('admin_stats', async (ctx) => {
   if (!isAdmin(ctx)) return answerCb(ctx);
   await answerCb(ctx);
 
-  const [total, active, blocked, moviesCount, viewsAgg, topMovie] = await Promise.all([
+  const DAY = 24 * 60 * 60 * 1000;
+  const [total, active, blocked, new24h, new7d, moviesCount, viewsAgg, topMovies, favAgg] = await Promise.all([
     User.countDocuments({}),
     User.countDocuments({ status: 'active' }),
     User.countDocuments({ status: 'blocked' }),
+    User.countDocuments({ joinedAt: { $gte: new Date(Date.now() - DAY) } }),
+    User.countDocuments({ joinedAt: { $gte: new Date(Date.now() - 7 * DAY) } }),
     Movie.countDocuments({}),
     Movie.aggregate([{ $group: { _id: null, total: { $sum: '$views' } } }]),
-    Movie.findOne().sort({ views: -1 }),
+    Movie.find().sort({ views: -1 }).limit(5).lean(),
+    User.aggregate([{ $group: { _id: null, total: { $sum: { $size: { $ifNull: ['$favorites', []] } } } } }]),
   ]);
 
   const totalViews = viewsAgg[0]?.total || 0;
+  const totalFavs = favAgg[0]?.total || 0;
+
+  const top = topMovies.length
+    ? '\n\n🏆 <b>Eng ko\'p ko\'rilgan 5 ta kino:</b>\n' +
+      topMovies
+        .map((m, i) => `${i + 1}. ${esc(shortLabel(movieName(m), 30))} (${esc(m.code)}) — 👁 ${m.views || 0}`)
+        .join('\n')
+    : '';
 
   const text =
     `📊 <b>Statistika</b>\n\n` +
     `👥 Jami foydalanuvchilar: ${total}\n` +
     `✅ Faol: ${active}\n` +
     `🚫 Bloklagan: ${blocked}\n` +
+    `🆕 Oxirgi 24 soatda qo'shilgan: ${new24h}\n` +
+    `📅 Oxirgi 7 kunda qo'shilgan: ${new7d}\n\n` +
     `🎬 Jami kinolar: ${moviesCount}\n` +
-    `👁 Jami ko'rishlar: ${totalViews}` +
-    (topMovie ? `\n🏆 Eng ko'p ko'rilgan: ${esc(topMovie.code)} (${topMovie.views} marta)` : '');
+    `👁 Jami ko'rishlar: ${totalViews}\n` +
+    `⭐ Saqlashlar: ${totalFavs}` +
+    top;
 
   await editOrReply(ctx, text, {
     parse_mode: 'HTML',
@@ -546,6 +591,152 @@ bot.action(/^movie_edit_caption_([a-f0-9]{24})$/, async (ctx) => {
 });
 
 // ---------------------------------------------------------------------------
+// 📥 Ko'p kino qo'shish: video yuborasiz — kod avtomatik beriladi
+// ---------------------------------------------------------------------------
+async function nextMovieCode() {
+  const rows = await Movie.find({ code: /^\d{1,9}$/ }).select('code').lean();
+  if (rows.length === 0) return '1001';
+  return String(Math.max(...rows.map((r) => Number(r.code))) + 1);
+}
+
+// Ikki video bir vaqtda kelsa bir xil kod chiqib qolishi mumkin — unique xato bo'lsa qayta urinamiz
+async function createMovieAutoCode(data) {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const code = await nextMovieCode();
+    try {
+      return await Movie.create({ ...data, code });
+    } catch (err) {
+      if (err && err.code === 11000) continue;
+      throw err;
+    }
+  }
+  throw new Error('Bo\'sh kod topilmadi');
+}
+
+bot.action('admin_bulk_add', async (ctx) => {
+  if (!isAdmin(ctx)) return answerCb(ctx);
+  await answerCb(ctx);
+  resetAdminState(ctx);
+  ctx.adminState.mode = 'BULK_ADD_WAIT_VIDEO';
+  ctx.adminState.temp = { count: 0 };
+
+  await ctx.reply(
+    "📥 Ko'p kino qo'shish\n\n" +
+      "Videolarni (izoh bilan) ketma-ket yuboravering. Har biriga kod avtomatik beriladi, " +
+      "nom esa izohning birinchi qatoridan olinadi.\n\n" +
+      "Tugatgach «✅ Tugatish» tugmasini bosing yoki /admin yuboring.",
+    Markup.inlineKeyboard([[Markup.button.callback('✅ Tugatish', 'admin_back')]])
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 👮 Adminlarni boshqarish (faqat .env dagi asosiy adminlar uchun)
+// ---------------------------------------------------------------------------
+async function renderAdminsPage() {
+  const dbAdmins = await Admin.find({}).sort({ addedAt: 1 }).lean();
+
+  const mainLines = [...ADMIN_IDS].map((id) => `⭐ <code>${id}</code> (asosiy)`).join('\n');
+  const dbLines = dbAdmins.length
+    ? dbAdmins.map((a) => `👤 <code>${a.telegramId}</code>${a.name ? ' — ' + esc(a.name) : ''}`).join('\n')
+    : '<i>Qo\'shilgan adminlar yo\'q</i>';
+
+  const text =
+    `👮 <b>Adminlar</b>\n\n${mainLines}\n\n${dbLines}\n\n` +
+    `Asosiy adminlar .env faylidagi ADMIN_ID orqali beriladi va bu yerdan o'chirilmaydi.`;
+
+  const buttons = dbAdmins.map((a) => [
+    Markup.button.callback(`❌ ${shortLabel(a.name || String(a.telegramId), 24)} (${a.telegramId})`, `adm_del_${a.telegramId}`),
+  ]);
+  buttons.push([Markup.button.callback("➕ Admin qo'shish", 'adm_add')]);
+  buttons.push([Markup.button.callback('⬅️ Orqaga', 'admin_back')]);
+
+  return { text, keyboard: Markup.inlineKeyboard(buttons) };
+}
+
+bot.action('admin_admins', async (ctx) => {
+  if (!isAdmin(ctx)) return answerCb(ctx);
+  if (!isMainAdmin(ctx)) return answerCb(ctx, '⚠️ Adminlarni faqat asosiy adminlar boshqara oladi');
+  await answerCb(ctx);
+  resetAdminState(ctx);
+  const { text, keyboard } = await renderAdminsPage();
+  await editOrReply(ctx, text, { parse_mode: 'HTML', ...keyboard });
+});
+
+bot.action('adm_add', async (ctx) => {
+  if (!isAdmin(ctx)) return answerCb(ctx);
+  if (!isMainAdmin(ctx)) return answerCb(ctx, '⚠️ Faqat asosiy adminlar uchun');
+  await answerCb(ctx);
+  resetAdminState(ctx);
+  ctx.adminState.mode = 'ADD_ADMIN_WAIT';
+
+  await ctx.reply(
+    "➕ Yangi admin qo'shish\n\n" +
+      "Quyidagilardan birini yuboring:\n" +
+      "• yangi adminning Telegram ID raqamini (ID ni @userinfobot orqali bilib olish mumkin)\n" +
+      "• yoki uning biror xabarini shu yerga forward qiling\n\n" +
+      "Bekor qilish uchun /admin yuboring."
+  );
+});
+
+bot.action(/^adm_del_(\d+)$/, async (ctx) => {
+  if (!isAdmin(ctx)) return answerCb(ctx);
+  if (!isMainAdmin(ctx)) return answerCb(ctx, '⚠️ Faqat asosiy adminlar uchun');
+
+  const id = Number(ctx.match[1]);
+  const removed = await Admin.findOneAndDelete({ telegramId: id }).lean();
+  dbAdminIds.delete(id);
+  await answerCb(ctx, removed ? "✅ Admin o'chirildi" : '⚠️ Admin topilmadi');
+
+  const { text, keyboard } = await renderAdminsPage();
+  await editOrReply(ctx, text, { parse_mode: 'HTML', ...keyboard });
+});
+
+// ---------------------------------------------------------------------------
+// 💾 Zaxira nusxa: kinolar va majburiy kanallar JSON fayl qilib yuboriladi
+// ---------------------------------------------------------------------------
+async function sendBackup(ctx) {
+  const [movies, settings] = await Promise.all([
+    Movie.find({}).sort({ createdAt: 1 }).lean(),
+    getSettings(),
+  ]);
+
+  const data = {
+    exportedAt: new Date().toISOString(),
+    movies: movies.map((m) => ({
+      code: m.code,
+      title: m.title || '',
+      caption: m.caption || '',
+      file_id: m.file_id,
+      file_type: m.file_type,
+      views: m.views || 0,
+      createdAt: m.createdAt,
+    })),
+    channels: (settings.channels || []).map((c) => ({ id: c.id, title: c.title, link: c.link, type: c.type })),
+  };
+
+  const stamp = new Date().toISOString().slice(0, 10);
+  await ctx.replyWithDocument(
+    { source: Buffer.from(JSON.stringify(data, null, 2), 'utf-8'), filename: `kino-bot-backup-${stamp}.json` },
+    {
+      caption:
+        `💾 Zaxira nusxa: ${data.movies.length} ta kino, ${data.channels.length} ta kanal.\n` +
+        `Eslatma: file_id lar faqat shu bot tokeni uchun ishlaydi.`,
+    }
+  );
+}
+
+bot.action('admin_backup', async (ctx) => {
+  if (!isAdmin(ctx)) return answerCb(ctx);
+  await answerCb(ctx);
+  await sendBackup(ctx);
+});
+
+bot.command('backup', async (ctx) => {
+  if (!isAdmin(ctx)) return;
+  await sendBackup(ctx);
+});
+
+// ---------------------------------------------------------------------------
 // ✉️ Reklama (Broadcast)
 // ---------------------------------------------------------------------------
 bot.action('admin_broadcast', async (ctx) => {
@@ -564,6 +755,36 @@ bot.action('admin_broadcast', async (ctx) => {
       "Xabar barcha foydalanuvchilarga nusxa (copy) qilib yuboriladi.\n\n" +
       "Bekor qilish uchun /admin yuboring."
   );
+});
+
+bot.action('broadcast_confirm', async (ctx) => {
+  if (!isAdmin(ctx)) return answerCb(ctx);
+  await answerCb(ctx);
+
+  const st = ctx.adminState;
+  if (st.mode !== 'BROADCAST_CONFIRM' || !st.temp.messageId) {
+    return editOrReply(ctx, '⚠️ Bu so\'rov eskirgan. Qaytadan /admin orqali reklama yuboring.');
+  }
+  if (broadcastRunning) {
+    resetAdminState(ctx);
+    return editOrReply(ctx, '⏳ Oldingi reklama hali yuborilmoqda.');
+  }
+
+  const { chatId, messageId } = st.temp;
+  resetAdminState(ctx);
+  await editOrReply(ctx, '🚀 Reklama yuborish boshlandi.');
+
+  // MUHIM: await qilinmaydi. Aks holda webhook so'rovi uzoq vaqt ochiq qoladi,
+  // Telegram javob kelmadi deb update'ni qayta yuboradi va reklama
+  // foydalanuvchilarga bir necha marta boradi.
+  runBroadcast(chatId, chatId, messageId);
+});
+
+bot.action('broadcast_cancel', async (ctx) => {
+  if (!isAdmin(ctx)) return answerCb(ctx);
+  await answerCb(ctx);
+  resetAdminState(ctx);
+  await editOrReply(ctx, '❌ Reklama bekor qilindi.');
 });
 
 async function runBroadcast(adminChatId, fromChatId, messageId) {
@@ -798,16 +1019,107 @@ bot.on('message', async (ctx, next) => {
     return;
   }
 
+  // ---- 4c) Ko'p kino qo'shish: har bir video avtomatik kod bilan saqlanadi ----
+  if (ctx.adminState.mode === 'BULK_ADD_WAIT_VIDEO') {
+    let fileId = null;
+    let fileType = 'video';
+    if (msg.video) {
+      fileId = msg.video.file_id;
+    } else if (msg.document && (msg.document.mime_type || '').startsWith('video/')) {
+      fileId = msg.document.file_id;
+      fileType = 'document';
+    }
+
+    if (!fileId) {
+      return ctx.reply('⚠️ Video yuboring. Tugatish uchun /admin yuboring.');
+    }
+
+    const caption = msg.caption || '';
+    const firstLine = caption.split('\n').find((l) => l.trim()) || '';
+    const movie = await createMovieAutoCode({
+      file_id: fileId,
+      file_type: fileType,
+      caption,
+      title: firstLine.trim().slice(0, 100),
+    });
+
+    ctx.adminState.temp.count = (ctx.adminState.temp.count || 0) + 1;
+    await ctx.reply(
+      `✅ Saqlandi — kod: ${movie.code}${movie.title ? '\n🏷 ' + movie.title : ''}\n` +
+        `Shu sessiyada jami: ${ctx.adminState.temp.count} ta. Yana video yuboring.`,
+      Markup.inlineKeyboard([[Markup.button.callback('✅ Tugatish', 'admin_back')]])
+    );
+    return;
+  }
+
+  // ---- 4d) Admin qo'shish: ID yoki forward kutilmoqda ----
+  if (ctx.adminState.mode === 'ADD_ADMIN_WAIT') {
+    if (!isMainAdmin(ctx)) {
+      resetAdminState(ctx);
+      return ctx.reply('⚠️ Adminlarni faqat asosiy adminlar boshqara oladi.');
+    }
+
+    let newId = null;
+    let newName = '';
+
+    const origin = msg.forward_origin;
+    const fwdUser = (origin && origin.type === 'user' && origin.sender_user) || msg.forward_from;
+    if (fwdUser) {
+      newId = fwdUser.id;
+      newName = [fwdUser.first_name, fwdUser.last_name].filter(Boolean).join(' ');
+    } else if (origin && origin.type === 'hidden_user') {
+      return ctx.reply("⚠️ Bu foydalanuvchi akkauntini yashirgan. Uning ID raqamini yuboring.");
+    } else if (msg.text && /^\d{5,15}$/.test(msg.text.trim())) {
+      newId = Number(msg.text.trim());
+      try {
+        const chat = await bot.telegram.getChat(newId); // faqat botni ishga tushirgan foydalanuvchi uchun ishlaydi
+        newName = [chat.first_name, chat.last_name].filter(Boolean).join(' ');
+      } catch (e) {
+        /* ism topilmasa ham ID bilan qo'shamiz */
+      }
+    }
+
+    if (!newId) {
+      return ctx.reply('⚠️ ID raqam yuboring yoki foydalanuvchining xabarini forward qiling.');
+    }
+    if (ADMIN_IDS.has(newId) || dbAdminIds.has(newId)) {
+      return ctx.reply('⚠️ Bu foydalanuvchi allaqachon admin.');
+    }
+
+    await Admin.create({ telegramId: newId, name: newName, addedBy: ctx.from.id });
+    dbAdminIds.add(newId);
+    resetAdminState(ctx);
+
+    await ctx.reply(`✅ Yangi admin qo'shildi: ${newName ? newName + ' — ' : ''}${newId}`);
+    // Yangi adminga xabar (agar u botni hali ishga tushirmagan bo'lsa, yuborilmaydi — muammo emas)
+    bot.telegram
+      .sendMessage(newId, "🛠 Siz botga admin qilib qo'shildingiz. Admin panel uchun /admin yuboring.")
+      .catch(() => {});
+    return;
+  }
+
   // ---- 5) Reklama: xabar kutilmoqda ----
   if (ctx.adminState.mode === 'BROADCAST_WAIT_MESSAGE') {
-    resetAdminState(ctx);
     if (broadcastRunning) {
+      resetAdminState(ctx);
       return ctx.reply('⏳ Oldingi reklama hali yuborilmoqda.');
     }
-    // MUHIM: await qilinmaydi. Aks holda webhook so'rovi uzoq vaqt ochiq qoladi,
-    // Telegram javob kelmadi deb update'ni qayta yuboradi va reklama
-    // foydalanuvchilarga bir necha marta boradi.
-    runBroadcast(msg.chat.id, msg.chat.id, msg.message_id);
+
+    // Darhol yubormaymiz: avval admin ko'rib chiqib, tasdiqlaydi
+    const activeCount = await User.countDocuments({ status: 'active' });
+    ctx.adminState.temp = { chatId: msg.chat.id, messageId: msg.message_id };
+    ctx.adminState.mode = 'BROADCAST_CONFIRM';
+
+    await ctx.reply(
+      `📋 Yuqoridagi xabar ${activeCount} ta faol foydalanuvchiga yuboriladi.\n\nTasdiqlaysizmi?`,
+      {
+        reply_parameters: { message_id: msg.message_id },
+        ...Markup.inlineKeyboard([
+          [Markup.button.callback('✅ Ha, yuborish', 'broadcast_confirm')],
+          [Markup.button.callback('❌ Bekor qilish', 'broadcast_cancel')],
+        ]),
+      }
+    );
     return;
   }
 
